@@ -114,7 +114,7 @@ impl Commander {
         if with_exit_code {
             env_vars.insert("TRIDENT_WITH_EXIT_CODE", "1".to_string());
         }
-        let mut child = self.spawn_fuzzer(target, env_vars, seed)?;
+        let mut child = self.spawn_coverage_fuzzer(target, env_vars, seed)?;
 
         coverage.notify_extension(NotificationType::Setup).await?;
         Self::handle_child(&mut child, with_exit_code).await?;
@@ -128,11 +128,7 @@ impl Commander {
         coverage: &Coverage,
         config: &TridentConfig,
     ) -> HashMap<&str, String> {
-        let mut rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
-        rustflags.push_str(&coverage.get_rustflags());
-
         let mut env_vars: HashMap<&str, String> = HashMap::new();
-        env_vars.insert("RUSTFLAGS", rustflags);
         env_vars.insert("LLVM_PROFILE_FILE", coverage.get_profraw_file());
         env_vars.insert("CARGO_LLVM_COV_TARGET_DIR", coverage.get_target_dir());
         env_vars.insert("FUZZER_LOOPCOUNT", coverage.get_loopcount().to_string());
@@ -140,10 +136,37 @@ impl Commander {
             "COVERAGE_SERVER_PORT",
             config.coverage_server_port().to_string(),
         );
-        // We need this to know whether to generate code for profraw file generation
         env_vars.insert("COLLECT_COVERAGE", "1".to_string());
 
         env_vars
+    }
+
+    /// Spawn fuzzer via `cargo llvm-cov run --no-report` so that the build,
+    /// instrumentation, and profraw metadata are all managed by cargo-llvm-cov.
+    /// This ensures `cargo llvm-cov report` can find the data afterwards.
+    #[throws]
+    fn spawn_coverage_fuzzer(
+        &self,
+        target: &str,
+        mut env_vars: HashMap<&str, String>,
+        seed: Option<String>,
+    ) -> tokio::process::Child {
+        if let Some(seed) = seed {
+            let _decoded_seed = hex::decode(&seed)
+                .unwrap_or_else(|_| panic!("The seed is not a valid hex string: {}", seed));
+
+            env_vars.insert("TRIDENT_FUZZ_SEED", seed);
+        }
+
+        Command::new("cargo")
+            .envs(env_vars)
+            .arg("llvm-cov")
+            .arg("run")
+            .arg("--no-report")
+            .arg("--bin")
+            .arg(target)
+            .arg("--release")
+            .spawn()?
     }
 
     #[throws]
