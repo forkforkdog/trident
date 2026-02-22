@@ -73,6 +73,11 @@ pub trait FlowExecutor: Send + 'static + Sized {
     /// * `current_iteration` - The current iteration number
     fn handle_llvm_coverage(&mut self, current_iteration: u64);
 
+    /// Called after a panic is caught to shrink the failing sequence.
+    /// Override in your harness to implement Echidna-style shrinking.
+    /// Default implementation is a no-op.
+    fn shrink_on_panic(&mut self) {}
+
     /// Main entry point for fuzzing execution
     ///
     /// This method orchestrates the entire fuzzing process, handling both
@@ -283,6 +288,9 @@ pub trait FlowExecutor: Send + 'static + Sized {
                 panic_occurred = true;
                 let panic_msg = Self::handle_panic(&panic_err, &mut fuzzer, None);
 
+                // Shrink the failing sequence (harness-implemented)
+                fuzzer.shrink_on_panic();
+
                 // Display panic message via progress bar or stderr
                 if let Some(ref pb) = pb {
                     pb.println(panic_msg);
@@ -438,6 +446,10 @@ pub trait FlowExecutor: Send + 'static + Sized {
             // Handle any panics that occurred
             if let Err(panic_err) = panic_result {
                 let panic_msg = Self::handle_panic(&panic_err, &mut fuzzer, Some(&panic_occurred));
+
+                // Shrink the failing sequence (harness-implemented)
+                fuzzer.shrink_on_panic();
+
                 progress_bar.println(panic_msg);
             }
 

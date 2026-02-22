@@ -8,6 +8,7 @@ use crate::trident_rng::TridentRng;
 
 mod client;
 pub mod flow_executor;
+pub mod shrinking;
 mod system;
 mod transaction_result;
 

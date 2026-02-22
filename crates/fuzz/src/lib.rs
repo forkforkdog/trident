@@ -52,6 +52,12 @@ pub mod fuzzing {
     pub use super::trident::Trident;
     pub use trident_fuzz_metrics::TridentFuzzingData;
 
+    /// Shrinking
+    pub use super::trident::shrinking::ShrinkableFlowCall;
+    pub use super::trident::shrinking::shrink;
+    pub use super::trident::shrinking::save_reproducer;
+    pub use super::trident::shrinking::save_shrunk_reproducer;
+
     /// Error
     pub use super::error::*;
 

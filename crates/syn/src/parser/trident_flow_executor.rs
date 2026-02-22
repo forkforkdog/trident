@@ -25,11 +25,17 @@ pub fn parse_trident_flow_executor(input: &ItemImpl) -> ParseResult<TridentFlowE
 
     let mut init_method = None;
     let mut end_method = None;
+    let mut shrink_method = None;
     let mut flow_methods = Vec::new();
 
-    // Collect init, end, and flow methods
+    // Collect init, end, shrink, and flow methods
     for item in &input.items {
         if let syn::ImplItem::Fn(method) = item {
+            // Check for shrink_on_panic method (name-based, no attribute needed)
+            if method.sig.ident == "shrink_on_panic" {
+                shrink_method = Some(method.sig.ident.clone());
+            }
+
             // First check for init methods
             if method.attrs.iter().any(|attr| attr.path().is_ident("init")) {
                 if init_method.is_some() {
@@ -109,6 +115,7 @@ pub fn parse_trident_flow_executor(input: &ItemImpl) -> ParseResult<TridentFlowE
         flow_methods,
         init_method,
         end_method,
+        shrink_method,
         generics,
     })
 }

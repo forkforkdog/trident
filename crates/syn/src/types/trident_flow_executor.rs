@@ -20,5 +20,6 @@ pub struct TridentFlowExecutorImpl {
     pub flow_methods: Vec<FlowMethod>,
     pub init_method: Option<Ident>,
     pub end_method: Option<Ident>,
+    pub shrink_method: Option<Ident>,
     pub generics: Generics,
 }

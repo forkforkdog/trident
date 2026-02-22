@@ -72,7 +72,8 @@ spl-pod = "0.5"
 
 # Misc
 thiserror = "1"
-serde = { version = "1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 rand = "0.8"
 itertools = "0"

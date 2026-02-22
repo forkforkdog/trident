@@ -36,6 +36,7 @@ impl TridentFlowExecutorImpl {
 
         let execute_flows_method = self.generate_execute_flows_method();
         let coverage_method = self.generate_coverage_method();
+        let shrink_method = self.generate_shrink_override();
 
         quote! {
             impl #impl_generics FlowExecutor for #type_name #ty_generics #where_clause {
@@ -61,6 +62,8 @@ impl TridentFlowExecutorImpl {
                 fn handle_llvm_coverage(&mut self, current_iteration: u64) {
                     #coverage_method
                 }
+
+                #shrink_method
             }
         }
     }
@@ -216,6 +219,22 @@ impl TridentFlowExecutorImpl {
                 let random_weight = self.trident.random_from_range(0..#total_weight);
                 #(#weight_ranges)*
             }
+        }
+    }
+
+    /// Generate shrink_on_panic override if the harness defines the method.
+    /// Forwards the trait call to the inherent method on the struct.
+    fn generate_shrink_override(&self) -> TokenStream {
+        if let Some(shrink_ident) = &self.shrink_method {
+            quote! {
+                fn shrink_on_panic(&mut self) {
+                    // Forward to the inherent method defined in the harness
+                    self.#shrink_ident();
+                }
+            }
+        } else {
+            // No shrink method defined — use the default no-op from the trait
+            quote! {}
         }
     }
 
