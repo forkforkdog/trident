@@ -6480,6 +6480,7 @@ dependencies = [
  "spl-token-group-interface",
  "spl-token-interface",
  "spl-token-metadata-interface",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "trident-config",

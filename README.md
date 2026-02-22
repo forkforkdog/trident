@@ -13,9 +13,17 @@
   The first and only manually-guided fuzzing framework for Solana programs written in Rust, processing up to 12,000 tx/s. <br/>
 
   Granted by the Solana Foundation, securing Kamino.
-  
-  
+
+
 <p>
+
+### What's new on `shrinking` branch
+
+**Per-iteration isolation (Echidna model).** Each fuzzing iteration now creates a fresh `Self::new()` instance instead of reusing one across iterations. This eliminates harness state leakage — accumulated Rust-side state (deposit IDs, counters, flags) no longer carries across iterations, so the shrink oracle (which always starts from a clean baseline) and the fuzzing loop now follow the exact same code path. Seed derivation is deterministic via `SHA-256(master_seed || thread_id || iteration)`, making any single iteration independently reproducible with `TRIDENT_FUZZ_DEBUG=<seed>`.
+
+**3-phase property-keyed shrink pipeline.** Shrinking is now framework-owned via `FlowExecutor::run_shrink_pipeline()` with an oracle-based API. Each sequence step returns a `ReplayTrace` with per-step `StepOutcome` for correct in-context revert detection. The pipeline runs three phases — removeReverts, removeUselessNoOps, shrinkSeq — and saves one reproducer per property key (e.g., `FAKE-vault-balance-cap`), deduplicated by a global `PropertyRegistry`. Harnesses provide replay capability via `take_recorded_sequence()` and `replay_call()`, wired automatically by the proc macro.
+
+**Rust reproducer generation.** Shrunk artifacts are now saved as both JSON and compilable Rust test files (`.rs`). Generated tests use `FuzzTest::new() + init() + replay_call()` with `#[should_panic(expected = "REPRODUCED")]` and can be included directly via `include!` in the harness. Parallel remainder distribution is fixed so no iterations are dropped (`10 iters / 3 threads = 4,3,3` not `3,3,3`).
 
 <p align="left">
 <a href="https://usetrident.xyz/" target="_blank" rel="noopener noreferrer">

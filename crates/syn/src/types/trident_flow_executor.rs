@@ -21,5 +21,7 @@ pub struct TridentFlowExecutorImpl {
     pub init_method: Option<Ident>,
     pub end_method: Option<Ident>,
     pub shrink_method: Option<Ident>,
+    pub execute_flow_call_method: Option<Ident>,
+    pub take_sequence_method: Option<Ident>,
     pub generics: Generics,
 }

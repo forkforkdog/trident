@@ -37,6 +37,9 @@ impl TridentFlowExecutorImpl {
         let execute_flows_method = self.generate_execute_flows_method();
         let coverage_method = self.generate_coverage_method();
         let shrink_method = self.generate_shrink_override();
+        let init_trait_method = self.generate_init_trait_method();
+        let replay_call_method = self.generate_replay_call_override();
+        let take_sequence_method = self.generate_take_sequence_override();
 
         quote! {
             impl #impl_generics FlowExecutor for #type_name #ty_generics #where_clause {
@@ -64,6 +67,9 @@ impl TridentFlowExecutorImpl {
                 }
 
                 #shrink_method
+                #init_trait_method
+                #replay_call_method
+                #take_sequence_method
             }
         }
     }
@@ -234,6 +240,49 @@ impl TridentFlowExecutorImpl {
             }
         } else {
             // No shrink method defined — use the default no-op from the trait
+            quote! {}
+        }
+    }
+
+    /// Generate init() trait method override that forwards to the #[init] method.
+    /// This exposes the init method as a standalone trait method for replay initialization.
+    fn generate_init_trait_method(&self) -> TokenStream {
+        if let Some(init_ident) = &self.init_method {
+            quote! {
+                fn init(&mut self) {
+                    self.#init_ident();
+                }
+            }
+        } else {
+            // No init method — use the default no-op from the trait
+            quote! {}
+        }
+    }
+
+    /// Generate replay_call() override that forwards to the harness's execute_flow_call method.
+    fn generate_replay_call_override(&self) -> TokenStream {
+        if let Some(exec_ident) = &self.execute_flow_call_method {
+            quote! {
+                fn replay_call(&mut self, call: &ShrinkableFlowCall) -> ReplayResult {
+                    self.#exec_ident(call)
+                }
+            }
+        } else {
+            // No execute_flow_call method — use the default from the trait
+            quote! {}
+        }
+    }
+
+    /// Generate take_recorded_sequence() override that forwards to the harness method.
+    fn generate_take_sequence_override(&self) -> TokenStream {
+        if let Some(take_ident) = &self.take_sequence_method {
+            quote! {
+                fn take_recorded_sequence(&mut self) -> Vec<ShrinkableFlowCall> {
+                    self.#take_ident()
+                }
+            }
+        } else {
+            // No take_recorded_sequence method — use the default from the trait
             quote! {}
         }
     }

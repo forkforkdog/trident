@@ -8,12 +8,40 @@ use std::time::Instant;
 use trident_fuzz_metrics::TridentFuzzingData;
 
 use crate::trident::Trident;
+use crate::trident::shrinking::ReplayResult;
+use crate::trident::shrinking::ShrinkableFlowCall;
+use crate::trident::shrinking::{ShrinkConfig, build_replay_trace};
+use crate::trident::shrinking::property_key::extract_property_key;
+use crate::trident::shrinking::property_registry::{self, ReproducerCost, ShrinkDecision};
 
 // Thread-local storage for panic location information.
 // When a panic occurs, the panic handler stores the location here so we can retrieve it
 // after catching the panic with catch_unwind.
 thread_local! {
     static PANIC_LOCATION: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// Structured panic context for property-keyed shrinking.
+pub struct PanicContext {
+    pub message: String,
+    pub location: String,
+    pub seed: String,
+    pub master_seed: String,
+    pub thread_id: Option<usize>,
+    pub iteration: u64,
+}
+
+impl PanicContext {
+    pub fn display(&self) -> String {
+        let thread_str = self.thread_id
+            .map(|t| format!("  thread: {}", t))
+            .unwrap_or_default();
+        format!(
+            "Assertion failed at {}: {}\n  seed: {}  master: {}  iter: {}{}",
+            self.location, self.message, self.seed, self.master_seed,
+            self.iteration, thread_str
+        )
+    }
 }
 
 /// Configuration constants for the flow executor
@@ -74,52 +102,185 @@ pub trait FlowExecutor: Send + 'static + Sized {
     fn handle_llvm_coverage(&mut self, current_iteration: u64);
 
     /// Called after a panic is caught to shrink the failing sequence.
-    /// Override in your harness to implement Echidna-style shrinking.
-    /// Default implementation is a no-op.
+    /// **Deprecated**: Prefer implementing `take_recorded_sequence()` and `replay_call()`
+    /// to let the framework own the shrink pipeline. This method is only called as a
+    /// backward-compatibility fallback when `take_recorded_sequence()` returns empty.
     fn shrink_on_panic(&mut self) {}
 
-    /// Main entry point for fuzzing execution
-    ///
-    /// This method orchestrates the entire fuzzing process, handling both
-    /// single-threaded and parallel execution based on the environment
-    /// and available system resources.
-    ///
-    /// # Arguments
-    /// * `iterations` - Total number of fuzzing iterations to run
-    /// * `flow_calls_per_iteration` - Number of flow calls per iteration
-    fn fuzz(iterations: u64, flow_calls_per_iteration: u64) {
-        // Setup panic handler to capture location information when panics occur
-        Self::setup_panic_handler();
+    /// Initialize the fuzzer for a new iteration or replay.
+    /// The proc macro forwards this to the `#[init]` method if defined.
+    /// Used by the framework shrink pipeline to prepare fresh instances for replay.
+    fn init(&mut self) {}
 
-        // Debug mode: run single iteration with provided seed (for reproducing specific failures)
-        if std::env::var(config::ENV_FUZZ_DEBUG).is_ok() {
-            println!("Debug mode detected: Running single iteration with provided seed");
-            Self::fuzz_single_threaded(1, flow_calls_per_iteration);
+    /// Take the recorded flow call sequence for shrinking.
+    /// Returns the sequence and clears the internal buffer.
+    /// Default returns empty vec (triggers `shrink_on_panic` fallback).
+    fn take_recorded_sequence(&mut self) -> Vec<ShrinkableFlowCall> {
+        Vec::new()
+    }
+
+    /// Replay a single flow call and return the result.
+    /// The proc macro forwards this to the harness's `execute_flow_call` method if defined.
+    /// Default returns `UnexpectedError` to prevent silent false negatives.
+    fn replay_call(&mut self, call: &ShrinkableFlowCall) -> ReplayResult {
+        ReplayResult::UnexpectedError(format!(
+            "replay_call not implemented for flow '{}'",
+            call.flow_name
+        ))
+    }
+
+    /// Framework-owned shrink pipeline (v2 — oracle-based, property-keyed).
+    /// Attempts to take the recorded sequence and run 3-phase shrinking with
+    /// per-step `ReplayTrace` for correct in-context revert detection.
+    /// Falls back to `shrink_on_panic()` for backward compatibility if no sequence recorded.
+    ///
+    /// Uses the property registry to gate shrink decisions per-property,
+    /// preventing duplicate work (375 files → 1 per property).
+    fn run_shrink_pipeline(&mut self, panic_ctx: &PanicContext) {
+        let sequence = self.take_recorded_sequence();
+        if sequence.is_empty() {
+            // Backward compat: harness may still use shrink_on_panic
+            self.shrink_on_panic();
             return;
         }
 
-        // Get or generate master seed for reproducible fuzzing
-        let master_seed = Self::get_or_generate_master_seed();
+        let property_key = extract_property_key(&panic_ctx.message, Some(&panic_ctx.location));
+        let cost = ReproducerCost::from_sequence(&sequence);
+        let registry = property_registry::global_registry();
+        let (decision, _lease) = registry.on_failure(&property_key, &cost);
+        // _lease is RAII: auto-releases in_progress on drop (even on panic)
 
-        // Determine number of threads to use (limited by available parallelism and iteration count)
+        match decision {
+            ShrinkDecision::Skip => {
+                eprintln!(
+                    "[SHRINK] Skipping [{}]: already have equal or better reproducer",
+                    property_key
+                );
+                return; // _lease drops here, releasing in_progress
+            }
+            ShrinkDecision::SaveUnshrunkAndShrink => {
+                crate::trident::shrinking::reproducer::save_reproducer_by_property(
+                    &sequence,
+                    &panic_ctx.message,
+                    &property_key,
+                    ".fuzz-artifacts/errors-unshrunk",
+                );
+            }
+            ShrinkDecision::ShrinkOnly => { /* re-shrink but don't overwrite unshrunk */ }
+        }
+
+        let config = ShrinkConfig::from_env_and_sequence(&sequence);
+        eprintln!(
+            "[SHRINK] v2 pipeline [{}]: {} flows, limit={}, seed={}",
+            property_key,
+            sequence.len(),
+            config.limit,
+            config.seed
+        );
+
+        let outcome =
+            crate::trident::shrinking::shrinker::shrink_with_oracle(sequence, config, |seq| {
+                let mut replay_fuzzer = Self::new();
+                replay_fuzzer.init();
+                build_replay_trace(seq, |call| replay_fuzzer.replay_call(call))
+            });
+
+        eprintln!(
+            "[SHRINK] v2 result [{}]: {} -> {} flows, {} total replays",
+            property_key,
+            outcome.stats.initial_len,
+            outcome.stats.final_len,
+            outcome.stats.total_replays
+        );
+
+        if !outcome.reproduced {
+            eprintln!(
+                "[SHRINK] Baseline replay failed for [{}] — skipping shrunk artifact",
+                property_key
+            );
+            return; // Unshrunk artifact already saved above — best available evidence
+        }
+
+        let shrunk_cost = ReproducerCost::from_sequence(&outcome.sequence);
+        if registry.on_shrink_complete(&property_key, &shrunk_cost) {
+            crate::trident::shrinking::reproducer::save_shrunk_reproducer_by_property(
+                &outcome.sequence,
+                &panic_ctx.message,
+                &property_key,
+                &outcome,
+            );
+        }
+        // _lease drops here, releasing in_progress
+    }
+
+    /// Main entry point for fuzzing execution
+    ///
+    /// Orchestrates the entire fuzzing process: debug replay, single-threaded,
+    /// or parallel execution. Each iteration creates a fresh `Self::new()` instance
+    /// for strict per-iteration isolation (Echidna model).
+    fn fuzz(iterations: u64, flow_calls_per_iteration: u64) {
+        Self::setup_panic_handler();
+
+        // Debug mode: single iteration with user-provided seed, no derivation
+        if std::env::var(config::ENV_FUZZ_DEBUG).is_ok() {
+            Self::fuzz_debug(flow_calls_per_iteration);
+            return;
+        }
+
+        let master_seed = Self::get_or_generate_master_seed();
+        println!("MASTER SEED: {}", hex::encode(master_seed));
+
         let num_threads = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .min(iterations as usize);
 
-        // Use single-threaded mode if we only have one thread or one iteration
         if num_threads <= 1 || iterations <= 1 {
-            Self::fuzz_single_threaded(iterations, flow_calls_per_iteration);
+            Self::fuzz_single_threaded(iterations, flow_calls_per_iteration, master_seed);
             return;
         }
 
-        // Use parallel mode for better performance with multiple threads
         Self::fuzz_parallel(
             iterations,
             flow_calls_per_iteration,
             num_threads,
             master_seed,
         );
+    }
+
+    /// Debug mode: replay a single iteration with a user-provided seed.
+    /// No seed derivation — the provided seed is used directly.
+    fn fuzz_debug(flow_calls_per_iteration: u64) {
+        let debug_seed_hex = std::env::var(config::ENV_FUZZ_DEBUG).unwrap();
+        let debug_seed = Self::parse_hex_seed(&debug_seed_hex);
+        let with_exit_code = std::env::var(config::ENV_WITH_EXIT_CODE).is_ok();
+        println!("Debug mode - seed: {}", debug_seed_hex);
+
+        let mut fuzzer = Self::new();
+        fuzzer.trident_mut().set_master_seed_for_debug(debug_seed);
+
+        let mut panic_occurred = false;
+        let panic_result = catch_unwind(AssertUnwindSafe(|| {
+            let _ = fuzzer.execute_flows(flow_calls_per_iteration);
+        }));
+
+        if let Err(panic_err) = panic_result {
+            panic_occurred = true;
+            let panic_ctx = Self::handle_panic(
+                &panic_err, &mut fuzzer, None, &debug_seed, None, 0,
+            );
+            fuzzer.run_shrink_pipeline(&panic_ctx);
+            eprintln!("{}", panic_ctx.display());
+        }
+
+        let fuzzing_data = fuzzer.trident_mut().get_fuzzing_data();
+        Self::output_metrics_if_enabled(&fuzzing_data);
+
+        if with_exit_code {
+            let exit_code =
+                Self::determine_exit_code(with_exit_code, panic_occurred, &fuzzing_data);
+            std::process::exit(exit_code);
+        }
     }
 
     /// Sets up a global panic handler that captures panic location information.
@@ -149,12 +310,15 @@ pub trait FlowExecutor: Send + 'static + Sized {
     }
 
     /// Handles a caught panic by logging it and updating the panic tracking flag.
-    /// Returns the formatted panic message for display.
+    /// Returns a structured PanicContext for property-keyed shrinking.
     fn handle_panic(
         panic_err: &Box<dyn std::any::Any + Send>,
         fuzzer: &mut Self,
         panic_occurred: Option<&Arc<AtomicBool>>,
-    ) -> String {
+        master_seed: &[u8; 32],
+        thread_id: Option<usize>,
+        iteration: u64,
+    ) -> PanicContext {
         // Mark that a panic occurred (for exit code handling)
         if let Some(flag) = panic_occurred {
             flag.store(true, Ordering::Relaxed);
@@ -166,10 +330,14 @@ pub trait FlowExecutor: Send + 'static + Sized {
             PANIC_LOCATION.with(|cell| cell.take().unwrap_or_else(|| "unknown".to_string()));
         let seed = hex::encode(fuzzer.trident_mut().get_current_seed());
 
-        format!(
-            "Assertion failed at {}: {} (seed: {})",
-            location, message, seed
-        )
+        PanicContext {
+            message,
+            location,
+            seed,
+            master_seed: hex::encode(master_seed),
+            thread_id,
+            iteration,
+        }
     }
 
     /// Determines the exit code based on panic status and configuration.
@@ -240,89 +408,58 @@ pub trait FlowExecutor: Send + 'static + Sized {
         }
     }
 
-    /// Executes fuzzing in a single thread.
-    /// This is used for debug mode, small iteration counts, or when only one thread is available.
-    fn fuzz_single_threaded(iterations: u64, flow_calls_per_iteration: u64) {
-        let mut fuzzer = Self::new();
-        let is_debug_mode = std::env::var(config::ENV_FUZZ_DEBUG).is_ok();
+    /// Executes fuzzing in a single thread with strict per-iteration isolation.
+    /// Each iteration creates a fresh `Self::new()` instance — no harness state leaks.
+    fn fuzz_single_threaded(
+        iterations: u64,
+        flow_calls_per_iteration: u64,
+        master_seed: [u8; 32],
+    ) {
         let with_exit_code = std::env::var(config::ENV_WITH_EXIT_CODE).is_ok();
-        let mut panic_occurred = false; // Simple bool since we're single-threaded
+        let mut panic_occurred = false;
+        let mut fuzzing_data = TridentFuzzingData::with_master_seed(master_seed);
 
-        // Configure debug seed if in debug mode
-        if is_debug_mode {
-            let debug_seed_hex = std::env::var(config::ENV_FUZZ_DEBUG).unwrap();
-            let debug_seed = Self::parse_hex_seed(&debug_seed_hex);
-            println!("Using debug seed: {}", debug_seed_hex);
-            fuzzer.trident_mut().set_master_seed_for_debug(debug_seed);
-        }
+        let total_flow_calls = iterations * flow_calls_per_iteration;
+        let pb = indicatif::ProgressBar::new(total_flow_calls);
+        pb.set_style(
+            indicatif::ProgressStyle::with_template(
+                "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} ({percent}%) [{eta_precise}] {msg}"
+            )
+            .unwrap()
+            .progress_chars("#>-"),
+        );
+        pb.set_message(format!(
+            "Fuzzing {} iterations with {} flow calls each...",
+            iterations, flow_calls_per_iteration
+        ));
 
-        // Setup progress bar (disabled in debug mode for cleaner output)
-        let pb = if is_debug_mode {
-            None
-        } else {
-            let total_flow_calls = iterations * flow_calls_per_iteration;
-            let pb = indicatif::ProgressBar::new(total_flow_calls);
-            pb.set_style(
-                indicatif::ProgressStyle::with_template(
-                    "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} ({percent}%) [{eta_precise}] {msg}"
-                )
-                .unwrap()
-                .progress_chars("#>-"),
-            );
-            pb.set_message(format!(
-                "Fuzzing {} iterations with {} flow calls each...",
-                iterations, flow_calls_per_iteration
-            ));
-            Some(pb)
-        };
-
-        // Main fuzzing loop: execute flows, catch panics, and track progress
         for i in 0..iterations {
-            // Catch panics from user code (assertions, invariants, etc.)
+            let mut fuzzer = Self::new();
+            fuzzer.trident_mut().set_derived_seed(master_seed, None, i);
+
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
                 let _ = fuzzer.execute_flows(flow_calls_per_iteration);
             }));
 
-            // Handle any panics that occurred
             if let Err(panic_err) = panic_result {
                 panic_occurred = true;
-                let panic_msg = Self::handle_panic(&panic_err, &mut fuzzer, None);
-
-                // Shrink the failing sequence (harness-implemented)
-                fuzzer.shrink_on_panic();
-
-                // Display panic message via progress bar or stderr
-                if let Some(ref pb) = pb {
-                    pb.println(panic_msg);
-                } else {
-                    eprintln!("{}", panic_msg);
-                }
+                let panic_ctx = Self::handle_panic(
+                    &panic_err, &mut fuzzer, None, &master_seed, None, i,
+                );
+                fuzzer.run_shrink_pipeline(&panic_ctx);
+                pb.println(panic_ctx.display());
             }
 
-            // Prepare for next iteration
-            fuzzer.trident_mut().next_iteration();
-            fuzzer.reset_fuzz_accounts();
-
-            // Handle coverage profiling if enabled
+            fuzzing_data._merge(fuzzer.trident_mut().get_fuzzing_data());
             Self::handle_coverage_if_enabled(&mut fuzzer, i + 1);
 
-            // Update progress bar
-            if let Some(ref pb) = pb {
-                pb.inc(flow_calls_per_iteration);
-                pb.set_message(format!("Iteration {}/{} completed", i + 1, iterations));
-            }
+            pb.inc(flow_calls_per_iteration);
+            pb.set_message(format!("Iteration {}/{} completed", i + 1, iterations));
         }
 
-        // Finalize progress bar
-        if let Some(pb) = pb {
-            pb.finish_with_message("Fuzzing completed!");
-        }
-
-        // Generate metrics if enabled
-        let fuzzing_data = fuzzer.trident_mut().get_fuzzing_data();
+        pb.finish_with_message("Fuzzing completed!");
         Self::output_metrics_if_enabled(&fuzzing_data);
 
-        // Exit with appropriate code if exit code mode is enabled
         if with_exit_code {
             let exit_code =
                 Self::determine_exit_code(with_exit_code, panic_occurred, &fuzzing_data);
@@ -330,20 +467,21 @@ pub trait FlowExecutor: Send + 'static + Sized {
         }
     }
 
-    /// Executes fuzzing across multiple threads for better performance.
-    /// Each thread runs a subset of iterations with its own fuzzer instance.
+    /// Executes fuzzing across multiple threads with strict per-iteration isolation.
+    /// Each thread creates a fresh `Self::new()` per iteration.
+    /// Remainder distribution ensures no iterations are dropped.
     fn fuzz_parallel(
         iterations: u64,
         flow_calls_per_iteration: u64,
         num_threads: usize,
         master_seed: [u8; 32],
     ) {
-        let iterations_per_thread = iterations / num_threads as u64;
+        let base = iterations / num_threads as u64;
+        let remainder = iterations % num_threads as u64;
         let total_flow_calls = iterations * flow_calls_per_iteration;
         let with_exit_code = std::env::var(config::ENV_WITH_EXIT_CODE).is_ok();
-        let panic_occurred = Arc::new(AtomicBool::new(false)); // Shared across threads
+        let panic_occurred = Arc::new(AtomicBool::new(false));
 
-        // Setup shared progress bar
         let main_pb = indicatif::ProgressBar::new(total_flow_calls);
         main_pb.set_style(
             indicatif::ProgressStyle::with_template(
@@ -357,12 +495,12 @@ pub trait FlowExecutor: Send + 'static + Sized {
             num_threads, iterations, flow_calls_per_iteration
         ));
 
-        // Spawn worker threads
         let mut handles = Vec::new();
-        for thread_id in 0..num_threads {
-            let thread_iterations = iterations_per_thread;
-            if thread_iterations == 0 {
-                continue; // Skip threads with no work
+        for t in 0..num_threads {
+            let thread_iters = base + if (t as u64) < remainder { 1 } else { 0 };
+            let global_offset = t as u64 * base + (t as u64).min(remainder);
+            if thread_iters == 0 {
+                continue;
             }
 
             let main_pb_clone = main_pb.clone();
@@ -370,8 +508,9 @@ pub trait FlowExecutor: Send + 'static + Sized {
             let handle = thread::spawn(move || -> TridentFuzzingData {
                 Self::run_thread_workload(
                     master_seed,
-                    thread_id,
-                    thread_iterations,
+                    t,
+                    global_offset,
+                    thread_iters,
                     flow_calls_per_iteration,
                     main_pb_clone,
                     panic_occurred_clone,
@@ -381,7 +520,6 @@ pub trait FlowExecutor: Send + 'static + Sized {
             handles.push(handle);
         }
 
-        // Collect results from all threads
         let mut fuzzing_data = TridentFuzzingData::with_master_seed(master_seed);
         for handle in handles {
             match handle.join() {
@@ -389,22 +527,18 @@ pub trait FlowExecutor: Send + 'static + Sized {
                     fuzzing_data._merge(thread_metrics);
                 }
                 Err(err) => {
-                    // This should rarely happen since we catch panics inside threads
-                    // Only occurs if the thread itself crashes (not user code)
                     eprintln!("Warning: Thread failed to join (not a fuzz test panic)");
                     if let Some(s) = err.downcast_ref::<&str>() {
                         eprintln!("  Message: {}", s);
                     } else if let Some(s) = err.downcast_ref::<String>() {
                         eprintln!("  Message: {}", s);
                     }
-                    // Continue processing other threads
                 }
             }
         }
 
         main_pb.finish_with_message("Parallel fuzzing completed!");
 
-        // Determine and set exit code
         let exit_code = Self::determine_exit_code(
             with_exit_code,
             panic_occurred.load(Ordering::Relaxed),
@@ -412,61 +546,52 @@ pub trait FlowExecutor: Send + 'static + Sized {
         );
 
         Self::output_metrics_if_enabled(&fuzzing_data);
-        println!("MASTER SEED used: {:?}", &hex::encode(master_seed));
-
         std::process::exit(exit_code);
     }
 
-    /// Runs the fuzzing workload for a single thread.
-    /// This is extracted to reduce complexity in fuzz_parallel.
+    /// Runs the fuzzing workload for a single thread with strict per-iteration isolation.
+    /// Each iteration creates a fresh `Self::new()` instance.
     fn run_thread_workload(
         master_seed: [u8; 32],
         thread_id: usize,
+        global_offset: u64,
         thread_iterations: u64,
         flow_calls_per_iteration: u64,
         progress_bar: indicatif::ProgressBar,
         panic_occurred: Arc<AtomicBool>,
     ) -> TridentFuzzingData {
-        let mut fuzzer = Self::new();
-        fuzzer
-            .trident_mut()
-            .set_master_seed_and_thread_id(master_seed, thread_id);
-
-        // Track progress updates to avoid excessive bar updates
+        let mut fuzzing_data = TridentFuzzingData::with_master_seed(master_seed);
         let mut last_update = Instant::now();
         let mut local_counter = 0u64;
 
-        // Execute iterations for this thread
         for i in 0..thread_iterations {
-            // Catch panics from user code (assertions, invariants, etc.)
+            let global_iter = global_offset + i;
+            let mut fuzzer = Self::new();
+            fuzzer.trident_mut().set_derived_seed(master_seed, Some(thread_id), global_iter);
+
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
                 let _ = fuzzer.execute_flows(flow_calls_per_iteration);
             }));
 
-            // Handle any panics that occurred
             if let Err(panic_err) = panic_result {
-                let panic_msg = Self::handle_panic(&panic_err, &mut fuzzer, Some(&panic_occurred));
-
-                // Shrink the failing sequence (harness-implemented)
-                fuzzer.shrink_on_panic();
-
-                progress_bar.println(panic_msg);
+                let panic_ctx = Self::handle_panic(
+                    &panic_err, &mut fuzzer, Some(&panic_occurred),
+                    &master_seed, Some(thread_id), global_iter,
+                );
+                fuzzer.run_shrink_pipeline(&panic_ctx);
+                progress_bar.println(panic_ctx.display());
             }
 
-            // Prepare for next iteration
-            fuzzer.trident_mut().next_iteration();
-            fuzzer.reset_fuzz_accounts();
+            fuzzing_data._merge(fuzzer.trident_mut().get_fuzzing_data());
 
-            // Handle coverage profiling (only thread 0 to avoid duplicate work)
             if thread_id == 0 {
-                Self::handle_coverage_if_enabled(&mut fuzzer, i + 1);
+                Self::handle_coverage_if_enabled(&mut fuzzer, global_iter + 1);
             }
 
-            // Batch progress updates for performance
             local_counter += flow_calls_per_iteration;
             let should_update = local_counter >= config::PROGRESS_UPDATE_INTERVAL
                 || last_update.elapsed() >= config::PROGRESS_UPDATE_DURATION
-                || i == thread_iterations - 1; // Always update on last iteration
+                || i == thread_iterations - 1;
 
             if should_update {
                 progress_bar.inc(local_counter);
@@ -475,12 +600,11 @@ pub trait FlowExecutor: Send + 'static + Sized {
             }
         }
 
-        // Ensure any remaining progress is reported
         if local_counter > 0 {
             progress_bar.inc(local_counter);
         }
 
-        fuzzer.trident_mut().get_fuzzing_data()
+        fuzzing_data
     }
 
     /// Handles LLVM coverage collection if coverage profiling is enabled.

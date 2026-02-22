@@ -26,14 +26,26 @@ pub fn parse_trident_flow_executor(input: &ItemImpl) -> ParseResult<TridentFlowE
     let mut init_method = None;
     let mut end_method = None;
     let mut shrink_method = None;
+    let mut execute_flow_call_method = None;
+    let mut take_sequence_method = None;
     let mut flow_methods = Vec::new();
 
-    // Collect init, end, shrink, and flow methods
+    // Collect init, end, shrink, replay, and flow methods
     for item in &input.items {
         if let syn::ImplItem::Fn(method) = item {
             // Check for shrink_on_panic method (name-based, no attribute needed)
             if method.sig.ident == "shrink_on_panic" {
                 shrink_method = Some(method.sig.ident.clone());
+            }
+
+            // Check for execute_flow_call method (name-based, forwards to replay_call trait method)
+            if method.sig.ident == "execute_flow_call" {
+                execute_flow_call_method = Some(method.sig.ident.clone());
+            }
+
+            // Check for take_recorded_sequence method (name-based, forwards to trait method)
+            if method.sig.ident == "take_recorded_sequence" {
+                take_sequence_method = Some(method.sig.ident.clone());
             }
 
             // First check for init methods
@@ -116,6 +128,8 @@ pub fn parse_trident_flow_executor(input: &ItemImpl) -> ParseResult<TridentFlowE
         init_method,
         end_method,
         shrink_method,
+        execute_flow_call_method,
+        take_sequence_method,
         generics,
     })
 }

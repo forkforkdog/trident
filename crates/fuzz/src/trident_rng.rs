@@ -33,29 +33,6 @@ impl TridentRng {
         self.rng = SmallRng::from_seed(self.seed);
     }
 
-    pub(crate) fn set_master_seed_and_thread_id(&mut self, seed: [u8; 32], thread_id: usize) {
-        let mut thread_hasher = Sha256::new();
-        thread_hasher.update(thread_id.to_le_bytes());
-        let thread_hash = thread_hasher.finalize();
-
-        let mut combined_hasher = Sha256::new();
-        combined_hasher.update(seed);
-        combined_hasher.update(thread_hash);
-        let final_hash = combined_hasher.finalize();
-
-        self.seed = final_hash.into();
-        self.rng = SmallRng::from_seed(self.seed);
-    }
-
-    pub(crate) fn rotate_seed(&mut self) {
-        let mut temp_rng = SmallRng::from_seed(self.seed);
-        let mut new_seed = [0; 32];
-        temp_rng.fill_bytes(&mut new_seed);
-
-        self.seed = new_seed;
-        self.rng = SmallRng::from_seed(self.seed);
-    }
-
     pub(crate) fn get_seed(&self) -> [u8; 32] {
         self.seed
     }
@@ -94,5 +71,75 @@ impl TridentRng {
 
     pub(crate) fn gen_bool(&mut self) -> bool {
         self.rng.gen_bool(0.5)
+    }
+
+    pub(crate) fn set_seed(&mut self, seed: [u8; 32]) {
+        self.seed = seed;
+        self.rng = SmallRng::from_seed(seed);
+    }
+
+    /// Derive deterministic per-iteration seed from master seed, optional thread id, and iteration.
+    /// Single-threaded: thread_id = None. Parallel: thread_id = Some(t).
+    pub(crate) fn derive_seed(
+        master: [u8; 32],
+        thread_id: Option<usize>,
+        iteration: u64,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(master);
+        if let Some(tid) = thread_id {
+            hasher.update(tid.to_le_bytes());
+        }
+        hasher.update(iteration.to_le_bytes());
+        hasher.finalize().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_inputs_same_seed() {
+        let master = [42u8; 32];
+        assert_eq!(
+            TridentRng::derive_seed(master, None, 5),
+            TridentRng::derive_seed(master, None, 5),
+        );
+    }
+
+    #[test]
+    fn different_iteration_different_seed() {
+        let master = [42u8; 32];
+        assert_ne!(
+            TridentRng::derive_seed(master, None, 0),
+            TridentRng::derive_seed(master, None, 1),
+        );
+    }
+
+    #[test]
+    fn different_thread_different_seed() {
+        let master = [42u8; 32];
+        assert_ne!(
+            TridentRng::derive_seed(master, Some(0), 5),
+            TridentRng::derive_seed(master, Some(1), 5),
+        );
+    }
+
+    #[test]
+    fn single_thread_none_differs_from_thread_zero() {
+        let master = [42u8; 32];
+        assert_ne!(
+            TridentRng::derive_seed(master, None, 5),
+            TridentRng::derive_seed(master, Some(0), 5),
+        );
+    }
+
+    #[test]
+    fn different_master_different_seed() {
+        assert_ne!(
+            TridentRng::derive_seed([1u8; 32], None, 0),
+            TridentRng::derive_seed([2u8; 32], None, 0),
+        );
     }
 }

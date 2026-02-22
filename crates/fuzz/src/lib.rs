@@ -54,9 +54,24 @@ pub mod fuzzing {
 
     /// Shrinking
     pub use super::trident::shrinking::ShrinkableFlowCall;
+    pub use super::trident::shrinking::ReplayResult;
     pub use super::trident::shrinking::shrink;
     pub use super::trident::shrinking::save_reproducer;
     pub use super::trident::shrinking::save_shrunk_reproducer;
+
+    /// Shrinking v2
+    pub use super::trident::shrinking::StepOutcome;
+    pub use super::trident::shrinking::ReplayTrace;
+    pub use super::trident::shrinking::ShrinkConfig;
+    pub use super::trident::shrinking::ShrinkStats;
+    pub use super::trident::shrinking::ShrinkOutcome;
+    pub use super::trident::shrinking::shrink_with_oracle;
+    pub use super::trident::shrinking::build_replay_trace;
+    pub use super::trident::shrinking::save_shrunk_reproducer_with_meta;
+
+    /// Property-based shrinking
+    pub use super::trident::shrinking::extract_property_key;
+    pub use super::trident::shrinking::ReproducerCost;
 
     /// Error
     pub use super::error::*;
